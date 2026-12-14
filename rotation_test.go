@@ -2,6 +2,7 @@ package tail
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -177,8 +178,10 @@ func TestFileMovedOverPathIsReadOnce(t *testing.T) {
 	tail := tailTest.StartTail("test.log", Config{Follow: true, ReOpen: true, MustExist: true})
 	defer tail.Stop()
 	expectLines(t, tail, "a", "b")
-	// Once this line arrives the tail's watch is registered, so the move
-	// below is seen by the watch's event loop, not by its setup.
+	// After this line the tail usually has its watch registered, so the
+	// move below is mostly seen by the watch's event loop; when it lands
+	// before the watch, the watch setup handles it. Both must read the
+	// new file once.
 	tailTest.AppendFile("test.log", "b2\n")
 	expectLines(t, tail, "b2")
 
@@ -188,4 +191,36 @@ func TestFileMovedOverPathIsReadOnce(t *testing.T) {
 	tailTest.AppendFile("test.log", "d\n")
 	expectLines(t, tail, "d")
 	expectNoLine(t, tail)
+}
+
+// Stop after StopAtEOF gives up the remaining lines at once instead of
+// reading them to the end of the file first.
+func TestStopAfterStopAtEOFGivesUpBacklog(t *testing.T) {
+	tailTest, cleanup := NewTailTest("stop-after-stop-at-eof", t)
+	defer cleanup()
+	const n = 100000
+	var b strings.Builder
+	for i := 0; i < n; i++ {
+		fmt.Fprintf(&b, "line%d\n", i)
+	}
+	tailTest.CreateFile("test.log", b.String())
+	tail := tailTest.StartTail("test.log", Config{Follow: true, MustExist: true})
+	expectLines(t, tail, "line0")
+
+	atEOF := make(chan struct{})
+	go func() {
+		tail.StopAtEOF()
+		close(atEOF)
+	}()
+	waitOrFail(t, tail.Dying(), "tail did not start stopping")
+	stopped := make(chan struct{})
+	go func() {
+		tail.Stop()
+		close(stopped)
+	}()
+	waitOrFail(t, stopped, "Stop did not return")
+	waitOrFail(t, atEOF, "StopAtEOF did not return")
+	if tail.lineNum >= n {
+		t.Fatalf("read all %d lines after Stop, want it to give them up", tail.lineNum)
+	}
 }

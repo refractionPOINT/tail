@@ -368,7 +368,7 @@ func (tail *Tail) tailFileSync() {
 
 		select {
 		case <-tail.Dying():
-			if tail.Err() == errStopAtEOF {
+			if tail.Err() == errStopAtEOF && !tail.stoppedNow() {
 				continue
 			}
 			return
@@ -457,11 +457,25 @@ func (tail *Tail) waitForChanges() error {
 	}
 }
 
+// stoppedNow reports whether Stop was called: remaining lines are given up,
+// even after StopAtEOF.
+func (tail *Tail) stoppedNow() bool {
+	select {
+	case <-tail.stopNow:
+		return true
+	default:
+		return false
+	}
+}
+
 // drainOpenFile reads the file that is open to its current end and sends
 // every line. With final, a trailing line with no newline is sent too: the
 // file is being left and the line will never be completed.
 func (tail *Tail) drainOpenFile(final bool) error {
 	for {
+		if tail.stoppedNow() {
+			return ErrStop
+		}
 		line, err := tail.readLine()
 		if err == nil {
 			tail.sendLine(line)
