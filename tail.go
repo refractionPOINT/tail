@@ -396,6 +396,24 @@ func (tail *Tail) waitForChanges() error {
 		if tail.ReOpen {
 			// XXX: we must not log from a library.
 			tail.Logger.Printf("Re-opening moved/deleted file %s ...", tail.Filename)
+			// A rotated file can still be written to until the writer
+			// switches to the new one (container runtimes do this), and
+			// nothing reads the old file once it is closed. Read what it
+			// holds now, wait for the new file, which shows the writer
+			// has switched, then read the old file a last time.
+			if err := tail.drainOpenFile(false); err != nil {
+				return err
+			}
+			if err := tail.waitForFile(); err != nil {
+				if err == tomb.ErrDying {
+					// Stopping, and the old file was read to its end.
+					return ErrStop
+				}
+				return err
+			}
+			if err := tail.drainOpenFile(true); err != nil {
+				return err
+			}
 			if err := tail.reopen(); err != nil {
 				return err
 			}
@@ -406,16 +424,66 @@ func (tail *Tail) waitForChanges() error {
 		tail.Logger.Printf("Stopping tail as file no longer exists: %s", tail.Filename)
 		return ErrStop
 	case <-tail.changes.Truncated:
-		// Always reopen truncated files (Follow is true)
+		// Always re-read truncated files from the start (Follow is true).
+		// A truncated file keeps its identity, so rewind the open file:
+		// reopening by name could pick up a different file if a rotation
+		// happened in the meantime, and read it twice.
 		tail.Logger.Printf("Re-opening truncated file %s ...", tail.Filename)
-		if err := tail.reopen(); err != nil {
+		if _, err := tail.file.Seek(0, io.SeekStart); err != nil {
 			return err
 		}
-		tail.Logger.Printf("Successfully reopened truncated %s", tail.Filename)
+		if tail.lineBuf != nil {
+			tail.lineBuf.Reset()
+		}
+		tail.lineNum = 0
 		tail.openReader()
+		tail.Logger.Printf("Successfully reopened truncated %s", tail.Filename)
 		return nil
 	case <-tail.Dying():
 		return ErrStop
+	}
+}
+
+// drainOpenFile reads the file that is open to its current end and sends
+// every line. With final, a trailing line with no newline is sent too: the
+// file is being left and the line will never be completed.
+func (tail *Tail) drainOpenFile(final bool) error {
+	for {
+		line, err := tail.readLine()
+		if err == nil {
+			tail.sendLine(line)
+			continue
+		}
+		if err != io.EOF {
+			return err
+		}
+		// Without CompleteLines a partial line comes back with EOF; the
+		// read loop sends it as well.
+		if line != "" {
+			tail.sendLine(line)
+		}
+		break
+	}
+	if final && tail.lineBuf != nil && tail.lineBuf.Len() > 0 {
+		tail.sendLine(tail.lineBuf.String())
+		tail.lineBuf.Reset()
+	}
+	return nil
+}
+
+// waitForFile returns once a file exists at the tailed path.
+func (tail *Tail) waitForFile() error {
+	for {
+		_, err := os.Stat(tail.Filename)
+		if err == nil {
+			return nil
+		}
+		if !os.IsNotExist(err) {
+			return err
+		}
+		if err := tail.watcher.BlockUntilExists(&tail.Tomb); err != nil {
+			return err
+		}
 	}
 }
 
@@ -458,10 +526,17 @@ func (tail *Tail) sendLine(line string) bool {
 	for _, line := range lines {
 		tail.lineNum++
 		offset, _ := tail.Tell()
+		l := &Line{line, tail.lineNum, SeekInfo{Offset: offset}, now, nil}
 		select {
-		case tail.Lines <- &Line{line, tail.lineNum, SeekInfo{Offset: offset}, now, nil}:
+		case tail.Lines <- l:
 		case <-tail.Dying():
-			return true
+			// StopAtEOF promises every line up to the end of the file,
+			// so the line must not be dropped because the consumer was
+			// not ready at that instant.
+			if tail.Err() != errStopAtEOF {
+				return true
+			}
+			tail.Lines <- l
 		}
 	}
 

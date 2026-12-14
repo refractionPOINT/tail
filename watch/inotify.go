@@ -90,14 +90,22 @@ func (fw *InotifyFileWatcher) ChangeEvents(t *tomb.Tomb, pos int64) (*FileChange
 		return opened != nil && !os.SameFile(opened, fi)
 	}
 
-	if err := Watch(fw.Filename); err != nil {
+	for attempt := 1; ; attempt++ {
+		err := Watch(fw.Filename)
+		if err == nil {
+			break
+		}
 		// The file can be moved away between the caller's last read and
 		// this watch. That is a deletion to the caller, not a failure.
 		if gone(os.Stat(fw.Filename)) {
 			changes.NotifyDeleted()
 			return changes, nil
 		}
-		return nil, err
+		// The same file can be back by now (a rotation that was undone):
+		// try again before giving up on the tail.
+		if attempt == 3 {
+			return nil, err
+		}
 	}
 
 	// The caller read up to pos before this watch existed, so a write, a

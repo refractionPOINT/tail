@@ -188,6 +188,15 @@ func (shared *InotifyTracker) removeWatch(winfo *watchInfo) error {
 		// Watch for new files to be created in the parent directory.
 		fname = filepath.Dir(fname)
 	}
+	// Removing a watch that is not registered (Tail.Cleanup after the tail's
+	// own goroutine already removed it) must not count below zero: the next
+	// Watch on this path would then see a count, skip watcher.Add, and that
+	// tail would never get an event.
+	if shared.watchNums[fname] <= 0 {
+		delete(shared.watchNums, fname)
+		shared.mux.Unlock()
+		return nil
+	}
 	shared.watchNums[fname]--
 	watchNum := shared.watchNums[fname]
 	if watchNum == 0 {
