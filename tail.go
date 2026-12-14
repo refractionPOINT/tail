@@ -323,7 +323,9 @@ func (tail *Tail) tailFileSync() {
 				// file when rate limit is reached.
 				msg := ("Too much log activity; waiting a second before resuming tailing")
 				offset, _ := tail.Tell()
-				tail.Lines <- &Line{msg, tail.lineNum, SeekInfo{Offset: offset}, time.Now(), errors.New(msg)}
+				if !tail.deliver(&Line{msg, tail.lineNum, SeekInfo{Offset: offset}, time.Now(), errors.New(msg)}) {
+					return
+				}
 				select {
 				case <-time.After(time.Second):
 				case <-tail.Dying():
@@ -539,6 +541,27 @@ func (tail *Tail) seekTo(pos SeekInfo) error {
 	return nil
 }
 
+// deliver sends l on Lines. It returns false when the tail is stopping and
+// the line was given up: on Stop, or once dying for any reason but
+// StopAtEOF. StopAtEOF promises every line up to the end of the file, so
+// then the line waits for the consumer, until Stop is called.
+func (tail *Tail) deliver(l *Line) bool {
+	select {
+	case tail.Lines <- l:
+		return true
+	case <-tail.Dying():
+		if tail.Err() != errStopAtEOF {
+			return false
+		}
+		select {
+		case tail.Lines <- l:
+			return true
+		case <-tail.stopNow:
+			return false
+		}
+	}
+}
+
 // sendLine sends the line(s) to Lines channel, splitting longer lines
 // if necessary. Return false if rate limit is reached.
 func (tail *Tail) sendLine(line string) bool {
@@ -553,21 +576,8 @@ func (tail *Tail) sendLine(line string) bool {
 	for _, line := range lines {
 		tail.lineNum++
 		offset, _ := tail.Tell()
-		l := &Line{line, tail.lineNum, SeekInfo{Offset: offset}, now, nil}
-		select {
-		case tail.Lines <- l:
-		case <-tail.Dying():
-			// StopAtEOF promises every line up to the end of the file,
-			// so the line must not be dropped because the consumer was
-			// not ready at that instant.
-			if tail.Err() != errStopAtEOF {
-				return true
-			}
-			select {
-			case tail.Lines <- l:
-			case <-tail.stopNow:
-				return true
-			}
+		if !tail.deliver(&Line{line, tail.lineNum, SeekInfo{Offset: offset}, now, nil}) {
+			return true
 		}
 	}
 

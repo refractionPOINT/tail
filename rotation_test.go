@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nxadm/tail/ratelimiter"
 )
 
 func nextLine(t *testing.T, tail *Tail) string {
@@ -205,6 +207,7 @@ func TestStopAfterStopAtEOFGivesUpBacklog(t *testing.T) {
 	}
 	tailTest.CreateFile("test.log", b.String())
 	tail := tailTest.StartTail("test.log", Config{Follow: true, MustExist: true})
+	defer tail.Stop()
 	expectLines(t, tail, "line0")
 
 	atEOF := make(chan struct{})
@@ -220,7 +223,33 @@ func TestStopAfterStopAtEOFGivesUpBacklog(t *testing.T) {
 	}()
 	waitOrFail(t, stopped, "Stop did not return")
 	waitOrFail(t, atEOF, "StopAtEOF did not return")
-	if tail.lineNum >= n {
-		t.Fatalf("read all %d lines after Stop, want it to give them up", tail.lineNum)
+	// line0 was taken and line1 was waiting for the consumer when Stop
+	// was called; nothing after it is read.
+	if tail.lineNum > 2 {
+		t.Fatalf("read %d lines, want at most 2 (line0 taken, line1 pending) after Stop", tail.lineNum)
 	}
+}
+
+// Stop ends a tail that waits to hand over the rate limiter's cooloff
+// notice to a consumer that no longer reads.
+func TestStopDuringRateLimitCooloff(t *testing.T) {
+	tailTest, cleanup := NewTailTest("stop-during-cooloff", t)
+	defer cleanup()
+	tailTest.CreateFile("test.log", "a\nb\nc\nd\n")
+	tail := tailTest.StartTail("test.log", Config{
+		Follow:      true,
+		MustExist:   true,
+		RateLimiter: ratelimiter.NewLeakyBucket(1, time.Hour),
+	})
+	defer tail.Stop()
+	// The bucket holds one line: the next one overflows it and the tail
+	// then waits to send the cooloff notice, which is never read.
+	expectLines(t, tail, "a", "b")
+
+	stopped := make(chan struct{})
+	go func() {
+		tail.Stop()
+		close(stopped)
+	}()
+	waitOrFail(t, stopped, "Stop did not return")
 }
