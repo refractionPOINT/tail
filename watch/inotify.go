@@ -67,12 +67,20 @@ func (fw *InotifyFileWatcher) BlockUntilExists(t *tomb.Tomb) error {
 }
 
 func (fw *InotifyFileWatcher) ChangeEvents(t *tomb.Tomb, pos int64) (*FileChanges, error) {
+	changes := NewFileChanges()
+
 	err := Watch(fw.Filename)
 	if err != nil {
+		// The file was moved or deleted after the caller's last read, as
+		// log rotation does. Report it so the caller reopens the file
+		// instead of stopping.
+		if _, statErr := os.Stat(fw.Filename); os.IsNotExist(statErr) {
+			changes.NotifyDeleted()
+			return changes, nil
+		}
 		return nil, err
 	}
 
-	changes := NewFileChanges()
 	fw.Size = pos
 
 	// The caller read up to pos before this watch existed, so a write, a

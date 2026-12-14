@@ -136,11 +136,14 @@ func (shared *InotifyTracker) addWatch(winfo *watchInfo) error {
 	shared.mux.Lock()
 	defer shared.mux.Unlock()
 
+	newChan, newDone := false, false
 	if shared.chans[winfo.fname] == nil {
 		shared.chans[winfo.fname] = make(chan fsnotify.Event)
+		newChan = true
 	}
 	if shared.done[winfo.fname] == nil {
 		shared.done[winfo.fname] = make(chan bool)
+		newDone = true
 	}
 
 	fname := winfo.fname
@@ -156,6 +159,15 @@ func (shared *InotifyTracker) addWatch(winfo *watchInfo) error {
 	}
 	if err == nil {
 		shared.watchNums[fname]++
+	} else {
+		// Nothing is watched, so the caller will not call RemoveWatch:
+		// drop what this call created.
+		if newChan {
+			delete(shared.chans, winfo.fname)
+		}
+		if newDone {
+			delete(shared.done, winfo.fname)
+		}
 	}
 	return err
 }

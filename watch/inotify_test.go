@@ -44,6 +44,48 @@ func TestChangeEventsReportsChangesBeforeWatch(t *testing.T) {
 	}
 }
 
+// A file rotated away after the last read cannot be watched any more. That
+// is a deletion for the caller (which reopens the file), not an error that
+// ends the tail.
+func TestChangeEventsReportsFileGoneBeforeWatch(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "test.log")
+	var tmb tomb.Tomb
+	defer tmb.Done()
+	defer tmb.Kill(nil)
+	changes, err := NewInotifyFileWatcher(name).ChangeEvents(&tmb, 6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-changes.Deleted:
+	default:
+		t.Fatal("missing file not reported as deleted")
+	}
+
+	// The failed watch left nothing behind: once the file is back it is
+	// watched normally.
+	if err := os.WriteFile(name, []byte("line1\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	changes, err = NewInotifyFileWatcher(name).ChangeEvents(&tmb, 6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(name, os.O_APPEND|os.O_WRONLY, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.WriteString("line2\n"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-changes.Modified:
+	case <-time.After(5 * time.Second):
+		t.Fatal("write not reported after the file came back")
+	}
+}
+
 func TestChangeEventsQuietWhenUnchanged(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "test.log")
 	if err := os.WriteFile(name, []byte("line1\n"), 0644); err != nil {
