@@ -86,6 +86,60 @@ func TestChangeEventsReportsFileGoneBeforeWatch(t *testing.T) {
 	}
 }
 
+// Rotation renames the file and creates a new one at the same path. If that
+// happens before the watch, the caller must reopen exactly once: reported as
+// a deletion, not also as a truncation of the new, shorter file.
+func TestChangeEventsReportsReplacedFileOnce(t *testing.T) {
+	dir := t.TempDir()
+	name := filepath.Join(dir, "test.log")
+	if err := os.WriteFile(name, []byte("line1\nline2\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	opened, err := os.Stat(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(name, name+".1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(name, []byte("new\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	var tmb tomb.Tomb
+	defer tmb.Done()
+	defer tmb.Kill(nil)
+	fw := NewInotifyFileWatcher(name)
+	fw.SetOpenedFile(opened)
+	changes, err := fw.ChangeEvents(&tmb, 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-changes.Deleted:
+	default:
+		t.Fatal("replaced file not reported as deleted")
+	}
+	select {
+	case <-changes.Truncated:
+		t.Fatal("replaced file also reported as truncated")
+	case <-changes.Modified:
+		t.Fatal("replaced file also reported as modified")
+	default:
+	}
+
+	// The opened file only applies to that one call.
+	changes, err = fw.ChangeEvents(&tmb, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-changes.Deleted:
+		t.Fatal("unchanged file reported as deleted")
+	default:
+	}
+}
+
 func TestChangeEventsQuietWhenUnchanged(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "test.log")
 	if err := os.WriteFile(name, []byte("line1\n"), 0644); err != nil {

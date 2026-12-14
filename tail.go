@@ -377,6 +377,11 @@ func (tail *Tail) waitForChanges() error {
 		if err != nil {
 			return err
 		}
+		if w, ok := tail.watcher.(interface{ SetOpenedFile(os.FileInfo) }); ok {
+			if fi, err := tail.file.Stat(); err == nil {
+				w.SetOpenedFile(fi)
+			}
+		}
 		tail.changes, err = tail.watcher.ChangeEvents(&tail.Tomb, pos)
 		if err != nil {
 			return err

@@ -19,10 +19,19 @@ import (
 type InotifyFileWatcher struct {
 	Filename string
 	Size     int64
+
+	opened os.FileInfo
+}
+
+// SetOpenedFile tells the next ChangeEvents call which file the caller has
+// open, so it can tell a file replaced at the same path (log rotation) from
+// one that was appended to or truncated.
+func (fw *InotifyFileWatcher) SetOpenedFile(fi os.FileInfo) {
+	fw.opened = fi
 }
 
 func NewInotifyFileWatcher(filename string) *InotifyFileWatcher {
-	fw := &InotifyFileWatcher{filepath.Clean(filename), 0}
+	fw := &InotifyFileWatcher{Filename: filepath.Clean(filename)}
 	return fw
 }
 
@@ -68,6 +77,8 @@ func (fw *InotifyFileWatcher) BlockUntilExists(t *tomb.Tomb) error {
 
 func (fw *InotifyFileWatcher) ChangeEvents(t *tomb.Tomb, pos int64) (*FileChanges, error) {
 	changes := NewFileChanges()
+	opened := fw.opened
+	fw.opened = nil
 
 	err := Watch(fw.Filename)
 	if err != nil {
@@ -84,15 +95,22 @@ func (fw *InotifyFileWatcher) ChangeEvents(t *tomb.Tomb, pos int64) (*FileChange
 	fw.Size = pos
 
 	// The caller read up to pos before this watch existed, so a write, a
-	// truncation or a deletion that happened in between produced no event.
-	// Without this check that change is not seen until the file changes
-	// again, which for a quiet log can be never.
+	// truncation, a deletion or a rotation that happened in between produced
+	// no event. Without this check that change is not seen until the file
+	// changes again, which for a quiet log can be never.
 	if fi, err := os.Stat(fw.Filename); err != nil {
 		if os.IsNotExist(err) {
 			RemoveWatch(fw.Filename)
 			changes.NotifyDeleted()
 			return changes, nil
 		}
+	} else if opened != nil && !os.SameFile(opened, fi) {
+		// The path now names another file (log rotation): the caller must
+		// reopen it. The watch may be on either file, so drop it rather
+		// than let it report the same rotation a second time.
+		RemoveWatch(fw.Filename)
+		changes.NotifyDeleted()
+		return changes, nil
 	} else if fi.Size() < pos {
 		changes.NotifyTruncated()
 	} else if fi.Size() > pos {
