@@ -177,6 +177,15 @@ func (fw *InotifyFileWatcher) ChangeEvents(t *tomb.Tomb, pos int64) (*FileChange
 					// XXX: report this error back to the user
 					util.Fatal("Failed to stat file %v: %v", fw.Filename, err)
 				}
+				// The stat is of the path. If another file was moved
+				// over it (the old one only gets an attribute event while
+				// it is open), the open file was replaced, not truncated
+				// or extended: report it like a rename.
+				if opened != nil && !os.SameFile(opened, fi) {
+					RemoveWatch(fw.Filename)
+					changes.NotifyDeleted()
+					return
+				}
 				fw.Size = fi.Size()
 
 				if prevSize > 0 && prevSize > fw.Size {

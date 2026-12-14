@@ -105,6 +105,10 @@ type Tail struct {
 
 	tomb.Tomb // provides: Done, Kill, Dying
 
+	// Closed by Stop, so a line held back for StopAtEOF can be given up.
+	stopNow  chan struct{}
+	stopOnce sync.Once
+
 	lk sync.Mutex
 }
 
@@ -129,6 +133,7 @@ func TailFile(filename string, config Config) (*Tail, error) {
 		Filename: filename,
 		Lines:    make(chan *Line),
 		Config:   config,
+		stopNow:  make(chan struct{}),
 	}
 
 	if config.CompleteLines {
@@ -181,14 +186,18 @@ func (tail *Tail) Tell() (offset int64, err error) {
 	return
 }
 
-// Stop stops the tailing activity.
+// Stop stops the tailing activity. It also ends a StopAtEOF that is waiting
+// for the consumer to take lines.
 func (tail *Tail) Stop() error {
+	tail.stopOnce.Do(func() { close(tail.stopNow) })
 	tail.Kill(nil)
 	return tail.Wait()
 }
 
-// StopAtEOF stops tailing as soon as the end of the file is reached. The function
-// returns an error,
+// StopAtEOF stops tailing as soon as the end of the file is reached, after
+// every line up to there was taken from Lines. Keep reading Lines from
+// another goroutine until it is closed, or call Stop to give up on the
+// remaining lines. The function returns an error,
 func (tail *Tail) StopAtEOF() error {
 	tail.Kill(errStopAtEOF)
 	return tail.Wait()
@@ -397,10 +406,14 @@ func (tail *Tail) waitForChanges() error {
 			// XXX: we must not log from a library.
 			tail.Logger.Printf("Re-opening moved/deleted file %s ...", tail.Filename)
 			// A rotated file can still be written to until the writer
-			// switches to the new one (container runtimes do this), and
-			// nothing reads the old file once it is closed. Read what it
-			// holds now, wait for the new file, which shows the writer
-			// has switched, then read the old file a last time.
+			// switches to the new one, and nothing reads the old file
+			// once it is closed. Read what it holds now, wait for the
+			// new file, then read the old file a last time. When the
+			// writer creates the new file itself (container runtimes
+			// reopening their log), that covers every line. When a
+			// rotation tool creates it and signals the writer later,
+			// lines written to the old file after this last read are
+			// still lost.
 			if err := tail.drainOpenFile(false); err != nil {
 				return err
 			}
@@ -536,7 +549,11 @@ func (tail *Tail) sendLine(line string) bool {
 			if tail.Err() != errStopAtEOF {
 				return true
 			}
-			tail.Lines <- l
+			select {
+			case tail.Lines <- l:
+			case <-tail.stopNow:
+				return true
+			}
 		}
 	}
 
