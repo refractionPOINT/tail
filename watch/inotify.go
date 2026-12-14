@@ -80,40 +80,47 @@ func (fw *InotifyFileWatcher) ChangeEvents(t *tomb.Tomb, pos int64) (*FileChange
 	opened := fw.opened
 	fw.opened = nil
 
-	err := Watch(fw.Filename)
-	if err != nil {
-		// The file was moved or deleted after the caller's last read, as
-		// log rotation does. Report it so the caller reopens the file
-		// instead of stopping.
-		if _, statErr := os.Stat(fw.Filename); os.IsNotExist(statErr) {
+	// gone reports whether the path no longer names the file the caller
+	// has open: it was deleted, or moved away and possibly replaced by a
+	// new file, as log rotation does. The caller must then reopen it.
+	gone := func(fi os.FileInfo, err error) bool {
+		if err != nil {
+			return os.IsNotExist(err)
+		}
+		return opened != nil && !os.SameFile(opened, fi)
+	}
+
+	if err := Watch(fw.Filename); err != nil {
+		// The file can be moved away between the caller's last read and
+		// this watch. That is a deletion to the caller, not a failure.
+		if gone(os.Stat(fw.Filename)) {
 			changes.NotifyDeleted()
 			return changes, nil
 		}
 		return nil, err
 	}
 
-	fw.Size = pos
-
 	// The caller read up to pos before this watch existed, so a write, a
 	// truncation, a deletion or a rotation that happened in between produced
 	// no event. Without this check that change is not seen until the file
 	// changes again, which for a quiet log can be never.
-	if fi, err := os.Stat(fw.Filename); err != nil {
-		if os.IsNotExist(err) {
-			RemoveWatch(fw.Filename)
-			changes.NotifyDeleted()
-			return changes, nil
-		}
-	} else if opened != nil && !os.SameFile(opened, fi) {
-		// The path now names another file (log rotation): the caller must
-		// reopen it. The watch may be on either file, so drop it rather
-		// than let it report the same rotation a second time.
+	fw.Size = pos
+	fi, err := os.Stat(fw.Filename)
+	switch {
+	case gone(fi, err):
+		// The watch may be on either the old or the new file: drop it
+		// rather than let it report the same change a second time.
 		RemoveWatch(fw.Filename)
 		changes.NotifyDeleted()
 		return changes, nil
-	} else if fi.Size() < pos {
+	case err != nil:
+		// Leave it to the event loop.
+	case fi.Size() < pos:
+		// The event loop compares against fw.Size: start it from the
+		// truncated size, or the next write looks like another truncation.
+		fw.Size = fi.Size()
 		changes.NotifyTruncated()
-	} else if fi.Size() > pos {
+	case fi.Size() > pos:
 		changes.NotifyModified()
 	}
 
