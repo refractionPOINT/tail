@@ -75,6 +75,22 @@ func (fw *InotifyFileWatcher) ChangeEvents(t *tomb.Tomb, pos int64) (*FileChange
 	changes := NewFileChanges()
 	fw.Size = pos
 
+	// The caller read up to pos before this watch existed, so a write, a
+	// truncation or a deletion that happened in between produced no event.
+	// Without this check that change is not seen until the file changes
+	// again, which for a quiet log can be never.
+	if fi, err := os.Stat(fw.Filename); err != nil {
+		if os.IsNotExist(err) {
+			RemoveWatch(fw.Filename)
+			changes.NotifyDeleted()
+			return changes, nil
+		}
+	} else if fi.Size() < pos {
+		changes.NotifyTruncated()
+	} else if fi.Size() > pos {
+		changes.NotifyModified()
+	}
+
 	go func() {
 
 		events := Events(fw.Filename)
