@@ -136,11 +136,14 @@ func (shared *InotifyTracker) addWatch(winfo *watchInfo) error {
 	shared.mux.Lock()
 	defer shared.mux.Unlock()
 
+	newChan, newDone := false, false
 	if shared.chans[winfo.fname] == nil {
 		shared.chans[winfo.fname] = make(chan fsnotify.Event)
+		newChan = true
 	}
 	if shared.done[winfo.fname] == nil {
 		shared.done[winfo.fname] = make(chan bool)
+		newDone = true
 	}
 
 	fname := winfo.fname
@@ -156,6 +159,15 @@ func (shared *InotifyTracker) addWatch(winfo *watchInfo) error {
 	}
 	if err == nil {
 		shared.watchNums[fname]++
+	} else {
+		// Nothing is watched, so the caller will not call RemoveWatch:
+		// drop what this call created.
+		if newChan {
+			delete(shared.chans, winfo.fname)
+		}
+		if newDone {
+			delete(shared.done, winfo.fname)
+		}
 	}
 	return err
 }
@@ -175,6 +187,15 @@ func (shared *InotifyTracker) removeWatch(winfo *watchInfo) error {
 	if winfo.isCreate() {
 		// Watch for new files to be created in the parent directory.
 		fname = filepath.Dir(fname)
+	}
+	// Removing a watch that is not registered (Tail.Cleanup after the tail's
+	// own goroutine already removed it) must not count below zero: the next
+	// Watch on this path would then see a count, skip watcher.Add, and that
+	// tail would never get an event.
+	if shared.watchNums[fname] <= 0 {
+		delete(shared.watchNums, fname)
+		shared.mux.Unlock()
+		return nil
 	}
 	shared.watchNums[fname]--
 	watchNum := shared.watchNums[fname]

@@ -19,10 +19,19 @@ import (
 type InotifyFileWatcher struct {
 	Filename string
 	Size     int64
+
+	opened os.FileInfo
+}
+
+// SetOpenedFile tells the next ChangeEvents call which file the caller has
+// open, so it can tell a file replaced at the same path (log rotation) from
+// one that was appended to or truncated.
+func (fw *InotifyFileWatcher) SetOpenedFile(fi os.FileInfo) {
+	fw.opened = fi
 }
 
 func NewInotifyFileWatcher(filename string) *InotifyFileWatcher {
-	fw := &InotifyFileWatcher{filepath.Clean(filename), 0}
+	fw := &InotifyFileWatcher{Filename: filepath.Clean(filename)}
 	return fw
 }
 
@@ -67,13 +76,61 @@ func (fw *InotifyFileWatcher) BlockUntilExists(t *tomb.Tomb) error {
 }
 
 func (fw *InotifyFileWatcher) ChangeEvents(t *tomb.Tomb, pos int64) (*FileChanges, error) {
-	err := Watch(fw.Filename)
-	if err != nil {
-		return nil, err
+	changes := NewFileChanges()
+	opened := fw.opened
+	fw.opened = nil
+
+	// gone reports whether the path no longer names the file the caller
+	// has open: it was deleted, or moved away and possibly replaced by a
+	// new file, as log rotation does. The caller must then reopen it.
+	gone := func(fi os.FileInfo, err error) bool {
+		if err != nil {
+			return os.IsNotExist(err)
+		}
+		return opened != nil && !os.SameFile(opened, fi)
 	}
 
-	changes := NewFileChanges()
+	for attempt := 1; ; attempt++ {
+		err := Watch(fw.Filename)
+		if err == nil {
+			break
+		}
+		// The file can be moved away between the caller's last read and
+		// this watch. That is a deletion to the caller, not a failure.
+		if gone(os.Stat(fw.Filename)) {
+			changes.NotifyDeleted()
+			return changes, nil
+		}
+		// The same file can be back by now (a rotation that was undone):
+		// try again before giving up on the tail.
+		if attempt == 3 {
+			return nil, err
+		}
+	}
+
+	// The caller read up to pos before this watch existed, so a write, a
+	// truncation, a deletion or a rotation that happened in between produced
+	// no event. Without this check that change is not seen until the file
+	// changes again, which for a quiet log can be never.
 	fw.Size = pos
+	fi, err := os.Stat(fw.Filename)
+	switch {
+	case gone(fi, err):
+		// The watch may be on either the old or the new file: drop it
+		// rather than let it report the same change a second time.
+		RemoveWatch(fw.Filename)
+		changes.NotifyDeleted()
+		return changes, nil
+	case err != nil:
+		// Leave it to the event loop.
+	case fi.Size() < pos:
+		// The event loop compares against fw.Size: start it from the
+		// truncated size, or the next write looks like another truncation.
+		fw.Size = fi.Size()
+		changes.NotifyTruncated()
+	case fi.Size() > pos:
+		changes.NotifyModified()
+	}
 
 	go func() {
 
@@ -119,6 +176,15 @@ func (fw *InotifyFileWatcher) ChangeEvents(t *tomb.Tomb, pos int64) (*FileChange
 					}
 					// XXX: report this error back to the user
 					util.Fatal("Failed to stat file %v: %v", fw.Filename, err)
+				}
+				// The stat is of the path. If another file was moved
+				// over it (the old one only gets an attribute event while
+				// it is open), the open file was replaced, not truncated
+				// or extended: report it like a rename.
+				if opened != nil && !os.SameFile(opened, fi) {
+					RemoveWatch(fw.Filename)
+					changes.NotifyDeleted()
+					return
 				}
 				fw.Size = fi.Size()
 
